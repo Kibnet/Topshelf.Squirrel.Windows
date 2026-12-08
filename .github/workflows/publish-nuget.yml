@@ -1,0 +1,193 @@
+name: NuGet Trusted Publishing
+on:
+  workflow_run:
+    workflows: ['NuGet release published']
+    types: [completed]
+  pull_request:
+    paths:
+      - '.github/workflows/publish-nuget.yml'
+      - '.github/workflows/nuget-release.yml'
+      - 'eng/nuget-release/**'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Validate packages or verify the NuGet login without pushing
+        required: true
+        type: choice
+        default: validate
+        options: [validate, verify]
+
+permissions: {}
+env:
+  PACKAGE_IDS: 'Topshelf.Squirrel.Windows'
+  FRAMEWORK: net46
+
+jobs:
+  plan:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'release')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+      version: ${{ steps.select.outputs.version }}
+      sha: ${{ steps.select.outputs.sha }}
+      tag: ${{ steps.select.outputs.tag }}
+      release_id: ${{ steps.select.outputs.release_id }}
+      prerelease: ${{ steps.select.outputs.prerelease }}
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        persist-credentials: false
+    - id: select
+      env:
+        GH_TOKEN: ${{ github.token }}
+        STABLE_V_ONLY: 'false'
+      run: python3 eng/nuget-release/plan.py
+
+  pack:
+    needs: plan
+    if: needs.plan.outputs.mode != 'verify'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      files: ${{ steps.preflight.outputs.files }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      OUTPUT: ${{ github.workspace }}/out-nuget
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        ref: ${{ needs.plan.outputs.sha }}
+        persist-credentials: false
+    - name: Restore and pack the .NET Framework 4.6 library
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        nuget restore src/Topshelf.Squirrel.Windows.sln -PackagesDirectory src/packages -NonInteractive
+        nuget install Microsoft.NETFramework.ReferenceAssemblies.net46 -Version 1.0.3 -OutputDirectory "$env:RUNNER_TEMP/ref" -NonInteractive
+        $reference = "$env:RUNNER_TEMP/ref/Microsoft.NETFramework.ReferenceAssemblies.net46.1.0.3/build/.NETFramework/v4.6"
+        $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+        $msbuild = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+        if (!$msbuild) { throw 'MSBuild was not found' }
+        & $msbuild src/Topshelf.Squirrel.Windows.csproj /p:Configuration=Release "/p:FrameworkPathOverride=$reference"
+        New-Item -ItemType Directory -Force $env:OUTPUT | Out-Null
+        nuget pack src/Topshelf.Squirrel.Windows.csproj -Properties Configuration=Release -Version $env:VERSION -OutputDirectory $env:OUTPUT -NonInteractive
+    - name: Check package contracts
+      run: python eng/nuget-release/packages.py validate
+    - name: Compare with existing public versions
+      if: needs.plan.outputs.mode == 'publish'
+      id: preflight
+      run: python eng/nuget-release/packages.py preflight
+    - id: upload
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: nuget-packages-${{ github.run_attempt }}
+        path: out-nuget/*.nupkg
+        # All public packages from this project are regular .nupkg archives.
+        if-no-files-found: error
+
+    - name: Require a complete release plan
+      if: needs.plan.outputs.mode == 'publish'
+      shell: pwsh
+      env:
+        FILES: ${{ steps.preflight.outputs.files }}
+        ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+      run: |
+        if ($env:ARTIFACT_ID -notmatch '^[1-9][0-9]*$' -or $env:FILES -notmatch '^\[.*\]$') { throw 'Incomplete release plan' }
+        $null = ConvertFrom-Json -NoEnumerate $env:FILES
+
+  verify:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'verify' && needs.plan.outputs.mode == 'verify' && github.ref == 'refs/heads/master'
+    needs: plan
+    runs-on: ubuntu-latest
+    environment: nuget
+    permissions:
+      id-token: write
+    steps:
+    - name: Verify the NuGet OIDC exchange
+      uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841
+      with:
+        user: Kibnet
+
+  publish:
+    needs: [plan, pack]
+    if: github.event_name == 'workflow_run' && needs.plan.outputs.mode == 'publish' && github.ref == 'refs/heads/master' && needs.pack.outputs.files != '[]'
+    runs-on: ubuntu-latest
+    environment: nuget
+    concurrency:
+      group: nuget-push-${{ needs.plan.outputs.version }}
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+    - name: Require this build's artifact ID
+      shell: bash
+      env:
+        ARTIFACT_ID: ${{ needs.pack.outputs.artifact }}
+      run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        artifact-ids: ${{ needs.pack.outputs.artifact }}
+        path: packages
+        merge-multiple: true
+    - name: Recheck the published release and tag
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ needs.plan.outputs.tag }}
+        SHA: ${{ needs.plan.outputs.sha }}
+        RELEASE_ID: ${{ needs.plan.outputs.release_id }}
+        PRE: ${{ needs.plan.outputs.prerelease }}
+      run: |
+        gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | jq -e --arg id "$RELEASE_ID" --arg pre "$PRE" '
+          (.id|tostring) == $id and (.prerelease|tostring) == $pre and .draft == false and .published_at != null'
+        test "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)" = "$SHA"
+    - id: login
+      uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841
+      with:
+        user: Kibnet
+    - name: Push checked packages
+      shell: pwsh
+      env:
+        KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        VERSION: ${{ needs.plan.outputs.version }}
+        FILES: ${{ needs.pack.outputs.files }}
+      run: |
+        $PSNativeCommandUseErrorActionPreference = $true
+        $allowed = @($env:PACKAGE_IDS.Split(' ') | ForEach-Object { "$_.$env:VERSION.nupkg" })
+        foreach ($file in (ConvertFrom-Json -NoEnumerate $env:FILES)) {
+          if ($file -cnotin $allowed) { throw "Unexpected package filename" }
+          dotnet nuget push "packages/$file" --api-key $env:KEY --source https://api.nuget.org/v3/index.json --skip-duplicate
+        }
+
+  public-check:
+    needs: [plan, pack, publish]
+    if: "!cancelled() && github.event_name == 'workflow_run' && github.event.workflow_run.event == 'release' && github.ref == 'refs/heads/master' && needs.plan.outputs.mode == 'publish' && needs.pack.result == 'success' && (needs.publish.result == 'success' || (needs.publish.result == 'skipped' && needs.pack.outputs.files == '[]'))"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      OUTPUT: ${{ github.workspace }}/nuget-public-check
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        persist-credentials: false
+    - name: Require this build's artifact ID
+      shell: bash
+      env:
+        ARTIFACT_ID: ${{ needs.pack.outputs.artifact }}
+      run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        artifact-ids: ${{ needs.pack.outputs.artifact }}
+        path: nuget-public-check
+        merge-multiple: true
+    - name: Check every public package
+      run: python eng/nuget-release/packages.py public
